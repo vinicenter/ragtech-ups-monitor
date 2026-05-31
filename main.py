@@ -20,6 +20,10 @@ HA_WEBHOOK_URL = os.getenv("HA_WEBHOOK_URL")
 INPUT_NOMINAL_VOLTAGE = int(os.getenv("INPUT_NOMINAL_VOLTAGE", "220"))
 OUTPUT_NOMINAL_VOLTAGE = int(os.getenv("OUTPUT_NOMINAL_VOLTAGE", "110"))
 
+
+def protocol_log(message: str):
+    print(f"[PROTOCOL] {message}")
+
 def push_kuma(status: str, msg: str):
     if not ENABLE_UPTIME_KUMA or not UPTIME_KUMA_URL:
         return
@@ -52,6 +56,19 @@ def to_ac_voltage(raw_value: int):
 def estimate_output_voltage(input_voltage: int):
     """Estimate UPS output voltage from input using nominal transformer ratio."""
     return round(input_voltage * OUTPUT_NOMINAL_VOLTAGE / INPUT_NOMINAL_VOLTAGE)
+
+
+def debug_protocol_frame(frame: bytes, previous_frame: bytes | None = None):
+    """Print the raw frame and byte deltas so the UPS protocol can be reverse engineered."""
+    indexed = ' '.join(f"{i:02}:{b:02x}" for i, b in enumerate(frame))
+    protocol_log(f"len={len(frame)} bytes={indexed}")
+
+    if previous_frame and len(previous_frame) == len(frame):
+        changes = []
+        for i, (old, new) in enumerate(zip(previous_frame, frame)):
+            if old != new:
+                changes.append(f"{i:02}:{old:02x}->{new:02x}")
+        protocol_log("changes=" + (', '.join(changes) if changes else 'none'))
 
 def parse_frame(data: bytes):
     hex_str = ''.join(f'{b:02x}' for b in data)
@@ -90,6 +107,7 @@ def parse_frame(data: bytes):
 
 
 def main():
+    previous_frame = None
     with serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=TIMEOUT) as ser:
         while True:
             ser.reset_input_buffer()
@@ -97,6 +115,8 @@ def main():
             time.sleep(0.5)
 
             frame = ser.read(64)
+            debug_protocol_frame(frame, previous_frame)
+            previous_frame = frame
 
             metrics = parse_frame(frame)
             if not metrics:
