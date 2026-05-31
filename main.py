@@ -10,6 +10,7 @@ TIMEOUT = float(os.getenv("TIMEOUT", "0.1"))
 
 ENABLE_UPTIME_KUMA = os.getenv("ENABLE_UPTIME_KUMA", "true").lower() == "true"
 ENABLE_HOME_ASSISTANT = os.getenv("ENABLE_HOME_ASSISTANT", "true").lower() == "true"
+DEBUG_UPS = os.getenv("DEBUG_UPS", "false").lower() == "true"
 
 REQUEST_HEX = os.environ["UPS_REQUEST_HEX"]
 REQUEST = bytes.fromhex(REQUEST_HEX)
@@ -20,6 +21,11 @@ HA_WEBHOOK_URL = os.getenv("HA_WEBHOOK_URL")
 MIN_AC_VOLTAGE = 80
 MAX_AC_VOLTAGE = 300
 AC_VOLTAGE_FACTOR = 1.06
+
+
+def debug_log(message: str):
+    if DEBUG_UPS:
+        print(f"[DEBUG] {message}")
 
 
 def push_kuma(status: str, msg: str):
@@ -55,8 +61,10 @@ def is_valid_ac_voltage(voltage: int):
 
 def parse_frame(data: bytes):
     hex_str = ''.join(f'{b:02x}' for b in data)
+    debug_log(f"Frame ({len(data)} bytes): {hex_str}")
 
     if not (hex_str.startswith("aa21") and len(hex_str) >= 62):
+        debug_log("Frame rejected: unexpected header or frame too short")
         return None
 
     raw_battery = int(hex_str[22:24], 16)
@@ -72,6 +80,17 @@ def parse_frame(data: bytes):
     input_voltage   = round(raw_input * AC_VOLTAGE_FACTOR)
     output_voltage  = round(raw_output * AC_VOLTAGE_FACTOR)
     output_voltage_alt = round(raw_output_alt * AC_VOLTAGE_FACTOR)
+    output_source = "primary"
+
+    debug_log(
+        "Raw bytes "
+        f"input=0x{raw_input:02x} output=0x{raw_output:02x} output_alt=0x{raw_output_alt:02x} "
+        f"load=0x{raw_load:02x} temp=0x{raw_temp:02x} charge=0x{raw_charge:02x}"
+    )
+    debug_log(
+        "Converted volts "
+        f"input={input_voltage} output={output_voltage} output_alt={output_voltage_alt}"
+    )
 
     # Some UPS frames can report an invalid primary output value.
     # If it is outside MIN_AC_VOLTAGE..MAX_AC_VOLTAGE, use the alternate byte when valid.
@@ -80,7 +99,20 @@ def parse_frame(data: bytes):
         and is_valid_ac_voltage(output_voltage_alt)
     ):
         output_voltage = output_voltage_alt
-    # If both readings are invalid, keep the primary value for visibility/debugging.
+        output_source = "alternate"
+    elif not is_valid_ac_voltage(output_voltage):
+        # Some units report garbage in both output bytes; input AC is usually the best estimate.
+        if is_valid_ac_voltage(input_voltage):
+            output_voltage = input_voltage
+            output_source = "input_fallback"
+        else:
+            output_source = "primary_invalid_all_sources"
+    # If everything is invalid, keep the primary value for visibility/debugging.
+
+    debug_log(
+        f"Output selected={output_voltage}V source={output_source} "
+        f"(valid_range={MIN_AC_VOLTAGE}-{MAX_AC_VOLTAGE})"
+    )
 
     if input_voltage < 100:
         ups_status = "Low Battery" if battery_charge < 30 else "On Battery"
