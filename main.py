@@ -11,6 +11,7 @@ TIMEOUT = float(os.getenv("TIMEOUT", "0.1"))
 ENABLE_UPTIME_KUMA = os.getenv("ENABLE_UPTIME_KUMA", "true").lower() == "true"
 ENABLE_HOME_ASSISTANT = os.getenv("ENABLE_HOME_ASSISTANT", "true").lower() == "true"
 DEBUG_UPS = os.getenv("DEBUG_UPS", "false").lower() == "true"
+DEBUG_PROTOCOL = os.getenv("DEBUG_PROTOCOL", "false").lower() == "true"
 
 REQUEST_HEX = os.environ["UPS_REQUEST_HEX"]
 REQUEST = bytes.fromhex(REQUEST_HEX)
@@ -61,6 +62,56 @@ def is_valid_ac_voltage(voltage: int):
     return MIN_AC_VOLTAGE <= voltage <= MAX_AC_VOLTAGE
 
 
+def to_ac_voltage(raw_value: int):
+    """Convert a raw UPS byte to AC voltage using the device factor."""
+    return round(raw_value * AC_VOLTAGE_FACTOR)
+
+
+def estimate_output_voltage(input_voltage: int):
+    """Estimate UPS output voltage from input using nominal transformer ratio."""
+    return round(input_voltage * OUTPUT_NOMINAL_VOLTAGE / INPUT_NOMINAL_VOLTAGE)
+
+
+def protocol_log(message: str):
+    if DEBUG_PROTOCOL:
+        print(f"[PROTOCOL] {message}")
+
+
+def debug_protocol_frame(frame: bytes, previous_frame: bytes | None = None):
+    """Log indexed raw bytes and candidate voltage-like bytes for protocol reverse engineering."""
+    if not DEBUG_PROTOCOL:
+        return
+
+    indexed = ' '.join(f"{i:02}:{b:02x}" for i, b in enumerate(frame))
+    protocol_log(f"len={len(frame)} bytes={indexed}")
+
+    if previous_frame and len(previous_frame) == len(frame):
+        changes = []
+        for i, (old, new) in enumerate(zip(previous_frame, frame)):
+            if old != new:
+                changes.append(f"{i:02}:{old:02x}->{new:02x}")
+        if changes:
+            protocol_log("changes=" + ', '.join(changes))
+        else:
+            protocol_log("changes=none")
+
+    target_voltage = OUTPUT_NOMINAL_VOLTAGE
+    candidates = []
+    for i, value in enumerate(frame):
+        candidate_voltage = to_ac_voltage(value)
+        if MIN_AC_VOLTAGE <= candidate_voltage <= MAX_AC_VOLTAGE:
+            score = abs(candidate_voltage - target_voltage)
+            candidates.append((score, i, value, candidate_voltage))
+
+    candidates.sort(key=lambda item: item[0])
+    top = candidates[:8]
+    if top:
+        formatted = ', '.join(
+            f"idx={idx:02} raw=0x{raw:02x} ac={ac}V" for _, idx, raw, ac in top
+        )
+        protocol_log(f"top_voltage_candidates(target={target_voltage}V) {formatted}")
+
+
 def parse_frame(data: bytes):
     hex_str = ''.join(f'{b:02x}' for b in data)
     debug_log(f"Frame ({len(data)} bytes): {hex_str}")
@@ -72,47 +123,28 @@ def parse_frame(data: bytes):
     raw_battery = int(hex_str[22:24], 16)
     raw_charge  = int(hex_str[16:18], 16)
     raw_input   = int(hex_str[52:54], 16)
-    raw_output  = int(hex_str[54:56], 16)
-    raw_output_alt = int(hex_str[56:58], 16)
     raw_temp    = int(hex_str[30:32], 16)
     raw_load    = int(hex_str[28:30], 16)
 
     battery_charge  = round(raw_charge * 0.393)
     battery_voltage = round((raw_battery * 0.1342) / 2, 2)
-    input_voltage   = round(raw_input * AC_VOLTAGE_FACTOR)
-    output_voltage  = round(raw_output * AC_VOLTAGE_FACTOR)
-    output_voltage_alt = round(raw_output_alt * AC_VOLTAGE_FACTOR)
-    output_source = "primary"
+    input_voltage   = to_ac_voltage(raw_input)
+    output_voltage  = estimate_output_voltage(input_voltage)
+    output_source = "nominal_ratio"
 
     debug_log(
         "Raw bytes "
-        f"input=0x{raw_input:02x} output=0x{raw_output:02x} output_alt=0x{raw_output_alt:02x} "
+        f"input=0x{raw_input:02x} "
         f"load=0x{raw_load:02x} temp=0x{raw_temp:02x} charge=0x{raw_charge:02x}"
     )
     debug_log(
         "Converted volts "
-        f"input={input_voltage} output={output_voltage} output_alt={output_voltage_alt}"
+        f"input={input_voltage} output_estimated={output_voltage} "
+        f"(ratio={OUTPUT_NOMINAL_VOLTAGE}/{INPUT_NOMINAL_VOLTAGE})"
     )
 
-    # Some UPS frames can report an invalid primary output value.
-    # If it is outside MIN_AC_VOLTAGE..MAX_AC_VOLTAGE, use the alternate byte when valid.
-    if (
-        not is_valid_ac_voltage(output_voltage)
-        and is_valid_ac_voltage(output_voltage_alt)
-    ):
-        output_voltage = output_voltage_alt
-        output_source = "alternate"
-    elif not is_valid_ac_voltage(output_voltage):
-        # Some units report garbage in both output bytes.
-        # Estimate output using configured nominal input/output (ex.: 220V -> 110V UPS).
-        if is_valid_ac_voltage(input_voltage):
-            output_voltage = round(
-                input_voltage * OUTPUT_NOMINAL_VOLTAGE / INPUT_NOMINAL_VOLTAGE
-            )
-            output_source = "nominal_ratio_fallback"
-        else:
-            output_source = "primary_invalid_all_sources"
-    # If everything is invalid, keep the primary value for visibility/debugging.
+    if not is_valid_ac_voltage(output_voltage):
+        output_source = "nominal_ratio_out_of_range"
 
     debug_log(
         f"Output selected={output_voltage}V source={output_source} "
@@ -139,13 +171,18 @@ def parse_frame(data: bytes):
 
 
 def main():
+    previous_frame = None
     with serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=TIMEOUT) as ser:
         while True:
             ser.reset_input_buffer()
             ser.write(REQUEST)
             time.sleep(0.5)
 
-            metrics = parse_frame(ser.read(64))
+            frame = ser.read(64)
+            debug_protocol_frame(frame, previous_frame)
+            previous_frame = frame
+
+            metrics = parse_frame(frame)
             if not metrics:
                 time.sleep(1)
                 continue
