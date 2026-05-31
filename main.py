@@ -21,6 +21,8 @@ HA_WEBHOOK_URL = os.getenv("HA_WEBHOOK_URL")
 MIN_AC_VOLTAGE = 80
 MAX_AC_VOLTAGE = 300
 AC_VOLTAGE_FACTOR = 1.06
+INPUT_NOMINAL_VOLTAGE = int(os.getenv("INPUT_NOMINAL_VOLTAGE", "220"))
+OUTPUT_NOMINAL_VOLTAGE = int(os.getenv("OUTPUT_NOMINAL_VOLTAGE", "110"))
 
 
 def debug_log(message: str):
@@ -101,10 +103,13 @@ def parse_frame(data: bytes):
         output_voltage = output_voltage_alt
         output_source = "alternate"
     elif not is_valid_ac_voltage(output_voltage):
-        # Some units report garbage in both output bytes; input AC is usually the best estimate.
+        # Some units report garbage in both output bytes.
+        # Estimate output using configured nominal input/output (ex.: 220V -> 110V UPS).
         if is_valid_ac_voltage(input_voltage):
-            output_voltage = input_voltage
-            output_source = "input_fallback"
+            output_voltage = round(
+                input_voltage * OUTPUT_NOMINAL_VOLTAGE / INPUT_NOMINAL_VOLTAGE
+            )
+            output_source = "nominal_ratio_fallback"
         else:
             output_source = "primary_invalid_all_sources"
     # If everything is invalid, keep the primary value for visibility/debugging.
