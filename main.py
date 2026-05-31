@@ -17,9 +17,6 @@ REQUEST = bytes.fromhex(REQUEST_HEX)
 UPTIME_KUMA_URL = os.getenv("UPTIME_KUMA_URL")
 HA_WEBHOOK_URL = os.getenv("HA_WEBHOOK_URL")
 
-MIN_AC_VOLTAGE = 80
-MAX_AC_VOLTAGE = 300
-AC_VOLTAGE_FACTOR = 1.06
 INPUT_NOMINAL_VOLTAGE = int(os.getenv("INPUT_NOMINAL_VOLTAGE", "220"))
 OUTPUT_NOMINAL_VOLTAGE = int(os.getenv("OUTPUT_NOMINAL_VOLTAGE", "110"))
 
@@ -48,16 +45,9 @@ def push_homeassistant(payload: dict):
     except Exception as e:
         print("Error Home Assistant:", e)
 
-
-def is_valid_ac_voltage(voltage: int):
-    """Return True when voltage is within configured AC operating bounds."""
-    return MIN_AC_VOLTAGE <= voltage <= MAX_AC_VOLTAGE
-
-
 def to_ac_voltage(raw_value: int):
     """Convert a raw UPS byte to AC voltage using the device factor."""
-    return round(raw_value * AC_VOLTAGE_FACTOR)
-
+    return round(raw_value * 1.06)
 
 def estimate_output_voltage(input_voltage: int):
     """Estimate UPS output voltage from input using nominal transformer ratio."""
@@ -100,7 +90,6 @@ def parse_frame(data: bytes):
 
 
 def main():
-    previous_frame = None
     with serial.Serial(SERIAL_PORT, BAUD_RATE, timeout=TIMEOUT) as ser:
         while True:
             ser.reset_input_buffer()
@@ -108,7 +97,6 @@ def main():
             time.sleep(0.5)
 
             frame = ser.read(64)
-            previous_frame = frame
 
             metrics = parse_frame(frame)
             if not metrics:
