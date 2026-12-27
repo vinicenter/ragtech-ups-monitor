@@ -51,26 +51,15 @@ cp .env.example .env
 
 2. Update `docker-compose.yml` to use the pre-built image:
 ```yaml
-version: '3.8'
-
 services:
   ups-monitor:
     image: vinicenter/ragtech-ups-monitor:latest
     container_name: ragtech-ups-monitor
     restart: unless-stopped
-    devices:
-      - /dev/ttyACM0:/dev/ttyACM0
+    volumes:
+      - /dev:/dev
     env_file:
       - .env
-    environment:
-      - SERIAL_PORT=${SERIAL_PORT:-/dev/ttyACM0}
-      - BAUD_RATE=${BAUD_RATE:-2560}
-      - TIMEOUT=${TIMEOUT:-0.1}
-      - UPS_REQUEST_HEX=${UPS_REQUEST_HEX}
-      - ENABLE_UPTIME_KUMA=${ENABLE_UPTIME_KUMA:-true}
-      - ENABLE_HOME_ASSISTANT=${ENABLE_HOME_ASSISTANT:-true}
-      - UPTIME_KUMA_URL=${UPTIME_KUMA_URL}
-      - HA_WEBHOOK_URL=${HA_WEBHOOK_URL}
     privileged: true
 ```
 
@@ -118,7 +107,7 @@ UPTIME_KUMA_URL=https://uptimekuma.example.com/api/push/YOUR_PUSH_KEY
 HA_WEBHOOK_URL=https://homeassistant.example.com/api/webhook/YOUR_WEBHOOK_ID
 ```
 
-4. Adjust the serial port in `docker-compose.yml` if needed (default is `/dev/ttyACM0`)
+4. Adjust `SERIAL_PORT` in `.env` if needed (default is `/dev/ttyACM0`)
 
 5. Start the service:
 ```bash
@@ -156,6 +145,11 @@ python main.py
 | `UPS_REQUEST_HEX` | **Yes** | - | Hex command to request UPS data |
 | `ENABLE_UPTIME_KUMA` | No | `true` | Enable Uptime Kuma integration |
 | `ENABLE_HOME_ASSISTANT` | No | `true` | Enable Home Assistant integration |
+| `POLL_INTERVAL` | No | `2` | Seconds between readings of the UPS |
+| `KUMA_INTERVAL` | No | `10` | Seconds between heartbeats sent to Uptime Kuma |
+| `HA_INTERVAL` | No | `10` | Seconds between updates sent to Home Assistant |
+| `STALE_AFTER` | No | `60` | Seconds without a valid reading before reporting `down` |
+| `LOG_LEVEL` | No | `INFO` | Use `DEBUG` to log every reading |
 | `UPTIME_KUMA_URL` | No* | - | Uptime Kuma push URL |
 | `HA_WEBHOOK_URL` | No* | - | Home Assistant webhook URL |
 
@@ -174,6 +168,12 @@ dmesg | grep tty
 
 Common ports: `/dev/ttyUSB0`, `/dev/ttyACM0`, `/dev/ttyS0`
 
+The number can change when the UPS is reconnected (`ttyACM0` becomes `ttyACM1`). To avoid that, set
+`SERIAL_PORT` to its stable name, listed by:
+```bash
+ls -l /dev/serial/by-id/
+```
+
 ### Finding the UPS Request Hex
 
 The `UPS_REQUEST_HEX` value is specific to your UPS model. For Ragtech 1200VA, use: `AA0400801E9E`
@@ -186,15 +186,13 @@ If you have tested other models, please open an issue or PR to share it with the
 
 ### Basic Setup
 ```yaml
-version: '3.8'
-
 services:
   ups-monitor:
     build: .
     container_name: ragtech-ups-monitor
     restart: unless-stopped
-    devices:
-      - /dev/ttyACM0:/dev/ttyACM0
+    volumes:
+      - /dev:/dev
     environment:
       - SERIAL_PORT=/dev/ttyACM0
       - BAUD_RATE=2560
@@ -208,15 +206,13 @@ services:
 
 ### With Pre-built Image
 ```yaml
-version: '3.8'
-
 services:
   ups-monitor:
     image: vinicenter/ragtech-ups-monitor:latest
     container_name: ragtech-ups-monitor
     restart: unless-stopped
-    devices:
-      - /dev/ttyACM0:/dev/ttyACM0
+    volumes:
+      - /dev:/dev
     env_file:
       - .env
     privileged: true
@@ -224,15 +220,13 @@ services:
 
 ### Multiple UPS Monitoring
 ```yaml
-version: '3.8'
-
 services:
   ups-monitor-1:
     build: .
     container_name: ups-monitor-1
     restart: unless-stopped
-    devices:
-      - /dev/ttyACM0:/dev/ttyACM0
+    volumes:
+      - /dev:/dev
     environment:
       - SERIAL_PORT=/dev/ttyACM0
       - UPS_REQUEST_HEX=AA0400801E9E
@@ -244,8 +238,8 @@ services:
     build: .
     container_name: ups-monitor-2
     restart: unless-stopped
-    devices:
-      - /dev/ttyUSB1:/dev/ttyUSB1
+    volumes:
+      - /dev:/dev
     environment:
       - SERIAL_PORT=/dev/ttyUSB1
       - UPS_REQUEST_HEX=AA0400801E9E
@@ -265,6 +259,14 @@ services:
 The monitor will send:
 - `status=up` with `msg=ok` when UPS is online
 - `status=down` with the UPS status when on battery or having issues
+- `status=down` with `No data from the UPS (<reason>)` when there is no valid reading for `STALE_AFTER` seconds
+
+A heartbeat is sent every `KUMA_INTERVAL` seconds, and immediately when the status changes. A change
+of status is only reported after two equal readings in a row.
+
+If Uptime Kuma runs in the same Docker network, prefer its internal address
+(`http://uptimekuma:3001/api/push/YOUR_PUSH_KEY`, where `uptimekuma` is the container name), so that
+heartbeats do not depend on DNS, the reverse proxy or certificates.
 
 ### Home Assistant
 
@@ -347,6 +349,18 @@ You can use these sensors in automations, dashboards, and other Home Assistant i
 
 ## Troubleshooting
 
+### "No heartbeat in the time window"
+
+Uptime Kuma writes this message itself when no push arrives in time. Problems with the UPS are reported
+as `No data from the UPS (...)` instead, so look at:
+
+1. Is the container running? `docker ps -a --filter name=ragtech-ups-monitor`
+2. Are pushes being rejected or failing? `docker logs ragtech-ups-monitor 2>&1 | grep "Uptime Kuma"`
+3. Is the "Heartbeat Interval" of the monitor at least 3 times `KUMA_INTERVAL`? 60 seconds is a good value.
+4. Was the UPS already `down`? Uptime Kuma also uses this text while the last push was `down`, for
+   example during a power outage, if the monitor has "Retries" or "Resend Notification" above 0.
+   Set both to 0: the monitor already filters brief failures.
+
 ### Permission Denied on Serial Port
 
 If running without Docker:
@@ -359,7 +373,7 @@ If using Docker, ensure `privileged: true` is set in docker-compose.yml.
 
 ### No Data Received
 
-1. Verify the serial port is correct: `ls -l /dev/ttyUSB*`
+1. Verify the serial port is correct: `ls -l /dev/ttyACM* /dev/ttyUSB*`
 2. Check the baud rate matches your UPS model
 3. Verify the `UPS_REQUEST_HEX` value is correct
 4. Check connections and cables
@@ -373,8 +387,10 @@ docker-compose logs ups-monitor
 
 Common issues:
 - Missing `UPS_REQUEST_HEX` environment variable
-- Serial device not mounted correctly
-- Invalid serial port configuration
+- Invalid value in a numeric variable or URL (the log says which one)
+
+A missing or disconnected UPS does not stop the container: it keeps trying to reconnect,
+and restarts itself after 5 minutes without the serial port.
 
 ## License
 
@@ -383,6 +399,13 @@ MIT License - feel free to use and modify as needed.
 ## Contributing
 
 Contributions are welcome! Please feel free to submit a Pull Request.
+
+### Running the Tests
+
+```bash
+pip install -r requirements.txt pytest
+pytest
+```
 
 ### Building and Publishing the Docker Image
 
